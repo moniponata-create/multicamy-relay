@@ -11,12 +11,17 @@ const server = http.createServer((req, res) => {
 
 const wss = new WebSocketServer({ server });
 
-// rooms: cameraId -> { sender: WebSocket | null, viewers: Set<WebSocket>, awake: boolean }
+// rooms: cameraId -> { sender: WebSocket | null, viewers: Set<WebSocket>, awake: boolean, recording: boolean }
 const rooms = new Map();
 
 function getRoom(cameraId) {
   if (!rooms.has(cameraId)) {
-    rooms.set(cameraId, { sender: null, viewers: new Set(), awake: false });
+    rooms.set(cameraId, {
+      sender: null,
+      viewers: new Set(),
+      awake: false,
+      recording: false,
+    });
   }
   return rooms.get(cameraId);
 }
@@ -28,6 +33,7 @@ function getCameraListPayload() {
       cameraId,
       online: Boolean(room.sender && room.sender.readyState === room.sender.OPEN),
       awake: room.awake,
+      recording: room.recording,
       viewers: room.viewers.size,
     });
   }
@@ -51,9 +57,11 @@ function sendControl(ws, type, cameraId) {
 
 function syncRoomPowerState(cameraId) {
   const room = getRoom(cameraId);
-  const shouldWake = room.viewers.size > 0;
-  room.awake = shouldWake && Boolean(room.sender && room.sender.readyState === room.sender.OPEN);
-  if (room.sender && room.sender.readyState === room.sender.OPEN) {
+  const senderOnline = Boolean(room.sender && room.sender.readyState === room.sender.OPEN);
+  const shouldWake = room.viewers.size > 0 || room.recording;
+  room.awake = shouldWake && senderOnline;
+
+  if (senderOnline) {
     sendControl(room.sender, shouldWake ? 'wake' : 'sleep', cameraId);
   }
   broadcastCameraList();
@@ -85,6 +93,7 @@ wss.on('connection', (ws, req) => {
       if (room.sender === ws) {
         room.sender = null;
         room.awake = false;
+        room.recording = false;
       }
       broadcastCameraList();
     });
@@ -110,15 +119,27 @@ wss.on('connection', (ws, req) => {
           broadcastCameraList();
         } else if (msg.type === 'sleep_all') {
           for (const [id, r] of rooms.entries()) {
-            if (r.viewers.size === 0) {
+            if (r.viewers.size === 0 && !r.recording) {
               r.awake = false;
               sendControl(r.sender, 'sleep', id);
             }
           }
           broadcastCameraList();
+        } else if ((msg.type === 'record_start' || msg.type === 'record_stop') && msg.cameraId) {
+          const targetId = String(msg.cameraId).trim();
+          const targetRoom = getRoom(targetId);
+          if (msg.type === 'record_start') {
+            targetRoom.recording = true;
+            targetRoom.awake = true;
+            sendControl(targetRoom.sender, 'wake', targetId);
+          } else {
+            targetRoom.recording = false;
+          }
+          sendControl(targetRoom.sender, msg.type, targetId);
+          broadcastCameraList();
         }
       } catch (_) {
-        // Игнорируем не-JSON служебные сообщения
+        // Игнорируем не-JSON сообщения
       }
     });
 
